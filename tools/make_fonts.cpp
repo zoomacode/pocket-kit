@@ -1,0 +1,133 @@
+// Regenerate the static type used by the ESP32 and the SDL preview.
+// Build and source details are in include/fonts/README.md.
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
+#include <hb-ft.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+static void check(int code) {
+    if (code) {
+        std::fprintf(stderr, "FreeType error %d\n", code);
+        std::exit(1);
+    }
+}
+
+struct Size {
+    const char* name;
+    unsigned pixels;
+    unsigned weight;
+    unsigned optical;
+    bool numeric;
+    double widthRatio = 1.0;
+    unsigned advance = 0;
+};
+
+static const Size interSizes[] = {
+    {"legend",  13, 620, 23, false, 0.90},
+    {"small",   14, 540, 14, false},
+    {"label",   16, 620, 16, false},
+    {"bold",    18, 640, 18, false},
+    {"title",   24, 650, 22, false},
+    {"big",     37, 650, 28, true},
+    {"giant",   52, 630, 32, true},
+};
+
+static const Size monoSizes[] = {
+    // JetBrains Mono has one axis (weight). The last column is the cell width.
+    {"legend",  13, 500, 0, false, 1.0,  7},
+    {"small",   14, 450, 0, false, 1.0,  8},
+    {"label",   16, 500, 0, false, 1.0,  9},
+    {"bold",    17, 550, 0, false, 1.0, 10},
+    {"title",   24, 500, 0, false, 1.0, 14},
+    {"big",     37, 500, 0, true,  1.0, 22},
+    {"giant",   52, 460, 0, true,  1.0, 31},
+};
+
+static void emit(FT_Face face, const Size& size) {
+    FT_Fixed axes[] = {FT_Fixed(size.optical << 16), FT_Fixed(size.weight << 16)};
+    if (size.optical) check(FT_Set_Var_Design_Coordinates(face, 2, axes)); // opsz, wght
+    else check(FT_Set_Var_Design_Coordinates(face, 1, axes+1)); // wght
+    check(FT_Set_Pixel_Sizes(face, 0, size.pixels));
+    double widthRatio = size.widthRatio;
+    if (size.advance) {
+        // Scale outlines to the requested grid using the unhinted 16.16 advance.
+        check(FT_Load_Char(face, '0', FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM));
+        widthRatio = size.advance * 65536.0 / face->glyph->linearHoriAdvance;
+    }
+    FT_Matrix scale{FT_Fixed(std::lround(65536*widthRatio)), 0, 0, 65536};
+    FT_Set_Transform(face, &scale, nullptr);
+    auto* font = hb_ft_font_create_referenced(face);
+    auto* buffer = hb_buffer_create();
+    hb_feature_t tabular{HB_TAG('t','n','u','m'), 1, 0, HB_FEATURE_GLOBAL_END};
+    std::vector<unsigned> data;
+    int first = size.numeric ? '.' : ' ', last = size.numeric ? ':' : '~';
+    std::printf("inline constexpr Glyph %sGlyphs[] = {\n", size.name);
+    for (int c = first; c <= last; ++c) {
+        hb_buffer_reset(buffer);
+        const char ch = char(c);
+        hb_buffer_add_utf8(buffer, &ch, 1, 0, 1);
+        hb_buffer_guess_segment_properties(buffer);
+        hb_shape(font, buffer, &tabular, 1);
+        auto idx = hb_buffer_get_glyph_infos(buffer, nullptr)->codepoint;
+        check(FT_Load_Glyph(face, idx, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT));
+        const auto& g = *face->glyph;
+        const auto& bitmap = g.bitmap;
+        // Keep the fractional advance. Position is rounded once per glyph.
+        auto advance = std::lround(g.linearHoriAdvance * widthRatio / 1024.0);
+        if (size.advance && advance != size.advance * 64L) {
+            std::fprintf(stderr, "Unexpected advance for %s '%c'\n", size.name, ch);
+            std::exit(1);
+        }
+        std::printf("    {%zu, %ld, %u, %u, %d, %d},\n", data.size(), long(advance),
+                    bitmap.width, bitmap.rows, g.bitmap_left, g.bitmap_top);
+        for (unsigned y = 0; y < bitmap.rows; ++y) {
+            auto row = bitmap.buffer + y * bitmap.pitch;
+            auto alpha = [&](unsigned x) {
+                if (x >= bitmap.width) return 0;
+                return int(std::round(15.0 * std::pow(row[x] / 255.0, 0.90)));
+            };
+            for (unsigned x = 0; x < bitmap.width; x += 2)
+                data.push_back((alpha(x) << 4) | alpha(x+1));
+        }
+    }
+    if (data.size() > 65535) std::exit(1);
+    std::printf("};\ninline constexpr uint8_t %sMask[] = {\n", size.name);
+    for (size_t i = 0; i < data.size(); ++i)
+        std::printf("0x%02x,%s", data[i], (i+1)%20 ? "" : "\n");
+    check(FT_Load_Char(face, 'H', FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT));
+    int baseline = (face->glyph->bitmap_top + 1) / 2;
+    std::printf("\n};\ninline constexpr Face %s{%sGlyphs, %sMask, %d, %d, %d};\n\n",
+                size.name, size.name, size.name, first, last, baseline);
+    hb_buffer_destroy(buffer);
+    hb_font_destroy(font);
+}
+
+int main(int argc, char** argv) {
+    bool mono = argc == 3 && std::strcmp(argv[1], "--mono") == 0;
+    if (!mono && argc != 2) {
+        std::fprintf(stderr, "Usage: %s [--mono] font.ttf\n", argv[0]);
+        return 2;
+    }
+    FT_Library lib;
+    FT_Face face;
+    check(FT_Init_FreeType(&lib));
+    check(FT_New_Face(lib, argv[argc-1], 0, &face));
+    const char* ns = mono ? "kit::type::mono" : "kit::type";
+    std::printf("// Generated by tools/make_fonts.cpp. See %s for the font license.\n"
+                "#pragma once\n#include \"face.hpp\"\nnamespace %s {\n",
+                mono ? "OFL-mono.txt" : "OFL.txt", ns);
+    if (mono) {
+        for (auto size : monoSizes) emit(face, size);
+    } else {
+        for (auto size : interSizes) emit(face, size);
+    }
+    std::printf("} // namespace %s\n", ns);
+    FT_Done_Face(face);
+    FT_Done_FreeType(lib);
+}
