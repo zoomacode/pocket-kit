@@ -116,20 +116,22 @@ static void shortcuts() {
     const auto defaults = s.shortcuts.packed();
     assert(Shortcuts::unpack(0).packed() == defaults);
     assert(Shortcuts::unpack(0xffff).packed() == defaults);
-    assert(Shortcuts::unpack(0xa280).packed() == defaults);
-    assert(Shortcuts::unpack(0xa218).packed() == defaults); // Valid tag, invalid A slot.
+    assert(Shortcuts::unpack(0xa280)[1].page == Page::Activity);
+    assert(Shortcuts::unpack(0xa290).packed() == defaults);
+    assert(Shortcuts::unpack(0xa219).packed() == defaults); // Valid tag, invalid A slot.
     s.page = Page::Settings;
     f.press(B);
     assert(s.page == Page::Buttons);
     for (Page target : {Page::Focus, Page::Markets, Page::Clock, Page::Level,
-                        Page::Watch, Page::Dice, Page::Settings, Page::Home}) {
+                        Page::Watch, Page::Dice, Page::Settings, Page::Activity, Page::Home}) {
         s.tap(290, 68);
         f.press(A, 700);
         assert(s.page == target);
         s.page = Page::Buttons;
     }
     assert(s.shortcuts.packed() == defaults);
-    s.tap(130, 68);  // Home wraps back to Settings.
+    s.tap(130, 68);  // Home wraps back to Activity.
+    s.tap(130, 68);  // Activity steps back to Settings.
     s.tap(290, 116); // Focus advances to Markets.
     s.tap(290, 164); // Markets advances to Clock.
     const auto custom = s.shortcuts.packed();

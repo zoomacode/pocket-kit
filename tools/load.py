@@ -39,7 +39,8 @@ def status(dev):
               ("touch", "imu", "rtc", "time", "storage", "settings", "charts",
                "saved", "group", "points", "frames", "uptime", "theme", "brightness",
                "dim", "vibration", "wifi", "samples", "turns", "gesture", "events", "focus",
-               "steady", "locked", "matched")), flush=True)
+               "steady", "locked", "matched", "face", "idleclock", "idlephotos", "delay", "lapstore",
+               "laps", "tracking", "sd", "photos", "memos", "videos", "rec", "mic", "spk")), flush=True)
         return fields
     raise ValueError("No status received. Check the firmware version and cable.")
 

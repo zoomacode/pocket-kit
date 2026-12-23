@@ -2,10 +2,12 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <atomic>
 #include <esp_http_client.h>
 #include <esp_sntp.h>
+#include <esp_wifi.h>
 
 // Arduino's WiFiClientSecure shadows the IDF esp_crt_bundle.h with a different
 // API. Use the native IDF bundle already linked into the ESP32 framework.
@@ -16,10 +18,17 @@ namespace {
 constexpr size_t bodyCapacity = 48 * 1024;
 constexpr time_t minClock = 1700000000;
 
-// One mailbox, owned by the UI except while the network task is fetching.
-enum class State { Starting, Idle, Fetching, Ready, Failed };
+// One producer (the UI) and one worker. An operation owns the mailbox until
+// delivery or cancellation has been acknowledged. Only the worker changes
+// radio configuration and waits for a scan, connection or quote.
+enum class State { Starting, Idle, Fetching, Ready, Failed,
+                   Scanning, Joining, Forgetting, SetupReady, Accepted, Cancelled };
+using Code = kit::WifiResult::Code;
 std::atomic<State> state{State::Starting};
+std::atomic<bool> configured{false};
 TaskHandle_t worker;
+kit::Network saved, candidate;
+kit::WifiResult result;
 char ticker[13];
 int slot;
 bool monthly;
@@ -118,12 +127,108 @@ bool fetch(char* body) {
     return bytes > 0 && chart(body, bytes);
 }
 
-void run(void* arg) {
-    auto net = static_cast<const kit::Network*>(arg);
-    WiFi.persistent(false);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(net->ssid, net->password);
-    while (!WiFi.isConnected()) delay(250);
+bool supported(wifi_auth_mode_t auth) {
+    return auth==WIFI_AUTH_WPA_PSK || auth==WIFI_AUTH_WPA2_PSK ||
+           auth==WIFI_AUTH_WPA_WPA2_PSK || auth==WIFI_AUTH_WPA3_PSK ||
+           auth==WIFI_AUTH_WPA2_WPA3_PSK;
+}
+
+bool storeNetwork(const kit::Network& net) {
+    Preferences storage;
+    if (!storage.begin("pocket-kit",false)) return false;
+    bool ok = *net.ssid ? storage.putBytes("network",&net,sizeof(net))==sizeof(net)
+                        : !storage.isKey("network") || storage.remove("network");
+    storage.end();
+    return ok;
+}
+
+void resumeSaved(bool replace=false) {
+    if (replace) {
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false,true);
+    }
+    if (*saved.ssid) {
+        WiFi.setAutoReconnect(true);
+        if (replace || !WiFi.isConnected()) WiFi.begin(saved.ssid,saved.password);
+    } else {
+        WiFi.setAutoReconnect(false);
+        WiFi.mode(WIFI_OFF);
+    }
+}
+
+Code findNetworks() {
+    // Keep an established connection, but suspend attempts to rejoin an
+    // unavailable network while the radio is scanning.
+    WiFi.setAutoReconnect(false);
+    if (*saved.ssid && !WiFi.isConnected()) {
+        WiFi.disconnect();
+        delay(80);
+    }
+    if (state==State::Cancelled || !WiFi.enableSTA(true)) return Code::ScanFailed;
+    // Wait on the network worker only. Arduino owns the AP list until the
+    // scan-complete callback has finished copying the driver's results.
+    const int count=WiFi.scanNetworks(false,false,false,160);
+    for (int i=0;i<count && state!=State::Cancelled;++i) {
+        const auto* ap=static_cast<const wifi_ap_record_t*>(WiFi.getScanInfoByIndex(i));
+        if (!ap) continue;
+        char name[33]{};
+        memcpy(name,ap->ssid,sizeof(name)-1);
+        result.add(name,ap->rssi,supported(ap->authmode));
+    }
+    WiFi.scanDelete();
+    return count<0 ? Code::ScanFailed : Code::Scanned;
+}
+
+Code testConnection() {
+    if (!*candidate.ssid || candidate.ssid[32] || candidate.password[63] ||
+        strlen(candidate.password)<8) return Code::JoinFailed;
+    WiFi.setAutoReconnect(false);
+    // Drop even an existing connection to the same SSID so a changed password
+    // has to authenticate. persistent(false) keeps this trial entirely in RAM.
+    WiFi.disconnect();
+    uint32_t start=millis();
+    while (WiFi.isConnected() && millis()-start<1000 && state!=State::Cancelled) delay(30);
+    if (state==State::Cancelled || WiFi.isConnected()) return Code::JoinFailed;
+    WiFi.begin(candidate.ssid,candidate.password);
+    start=millis();
+    while (state!=State::Cancelled && millis()-start<15000) {
+        if (WiFi.isConnected()) {
+            wifi_ap_record_t ap{};
+            if (esp_wifi_sta_get_ap_info(&ap)==ESP_OK && supported(ap.authmode) &&
+                !strncmp(reinterpret_cast<const char*>(ap.ssid),candidate.ssid,sizeof(ap.ssid))) {
+                if (state==State::Cancelled) break;
+                return Code::Joined;
+            }
+        }
+        delay(80);
+    }
+    return Code::JoinFailed;
+}
+
+void setupRequest(State job) {
+    if (job==State::Scanning) result.code=findNetworks();
+    else if (job==State::Joining) result.code=testConnection();
+    else if (job==State::Forgetting) result.code=Code::Forgotten;
+
+    // Leave the candidate untouched until the UI accepts or cancels it.
+    State expected=job;
+    if (job!=State::Cancelled && state.compare_exchange_strong(expected,State::SetupReady)) {
+        while (state==State::SetupReady) ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+    }
+    bool accepted=state==State::Accepted;
+    bool wrote=result.code==Code::Joined || result.code==Code::Forgotten;
+    if (wrote && accepted) {
+        saved=result.code==Code::Joined ? candidate : kit::Network{};
+        configured=bool(*saved.ssid);
+    }
+    bool undoTrial=job==State::Joining && !(accepted && result.code==Code::Joined);
+    resumeSaved(undoTrial || (accepted && result.code==Code::Forgotten));
+    candidate={};
+    result={};
+    state=State::Idle;
+}
+
+void syncClock() {
     // Keep the user's timezone intact while synchronizing UTC for TLS.
     if (!esp_sntp_enabled()) {
         esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
@@ -131,9 +236,30 @@ void run(void* arg) {
         esp_sntp_setservername(1, "time.google.com");
         esp_sntp_init();
     }
-    state = State::Idle;
+}
+
+void run(void*) {
+    WiFi.persistent(false);
+    WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
+    resumeSaved();
+    uint32_t retried=millis();
+    state=State::Idle;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Never block provisioning on the previous network being available.
+        ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000));
+        State job=state.load();
+        if (job==State::Scanning || job==State::Joining ||
+            job==State::Forgetting || job==State::Cancelled) {
+            setupRequest(job);
+            retried=millis();
+            continue;
+        }
+        if (*saved.ssid && WiFi.isConnected()) syncClock();
+        else if (*saved.ssid && millis()-retried>=30000) {
+            resumeSaved();
+            retried=millis();
+        }
+        if (job!=State::Fetching) continue;
         char* body = static_cast<char*>(ps_malloc(bodyCapacity));
         bool ok = body && fetch(body);
         free(body);
@@ -143,13 +269,62 @@ void run(void* arg) {
 }
 } // namespace
 
-void start(kit::Network& net) {
-    if (!worker && *net.ssid) xTaskCreate(run, "market", 12288, &net, 1, &worker);
+void start(const kit::Network& net) {
+    if (worker) return;
+    saved=net;
+    configured=bool(*net.ssid);
+    if (xTaskCreate(run,"market",12288,nullptr,1,&worker)!=pdPASS) worker=nullptr;
+}
+
+static bool submit(State job, const kit::Network& net={}) {
+    if (!worker) {
+        if (state!=State::Starting) return false;
+        result.code=job==State::Joining ? Code::JoinFailed :
+                    job==State::Forgetting ? Code::ForgetFailed : Code::ScanFailed;
+        state=State::SetupReady;
+        return true;
+    }
+    State current=state.load();
+    if (current!=State::Idle && current!=State::Failed) return false;
+    candidate=net;
+    state=job;
+    xTaskNotifyGive(worker);
+    return true;
+}
+
+bool scan() { return submit(State::Scanning); }
+bool join(const kit::Network& net) { return submit(State::Joining,net); }
+bool forget() { return submit(State::Forgetting); }
+
+bool setupBusy() {
+    State current=state.load();
+    return current==State::Scanning || current==State::Joining || current==State::Forgetting ||
+           current==State::SetupReady || current==State::Accepted || current==State::Cancelled;
+}
+
+void cancel() {
+    State current=state.load();
+    if (current!=State::Scanning && current!=State::Joining &&
+        current!=State::Forgetting && current!=State::SetupReady) return;
+    state=worker ? State::Cancelled : State::Starting;
+    if (worker) xTaskNotifyGive(worker);
+}
+
+bool poll(kit::WifiResult& out) {
+    if (state!=State::SetupReady) return false;
+    // The UI processes Back before polling. Commit only a result it is about
+    // to accept, so cancellation never requires rolling back a flash write.
+    if (result.code==Code::Joined && !storeNetwork(candidate)) result.code=Code::SaveFailed;
+    if (result.code==Code::Forgotten && !storeNetwork({})) result.code=Code::ForgetFailed;
+    out=result;
+    state=worker ? State::Accepted : State::Starting;
+    if (worker) xTaskNotifyGive(worker);
+    return true;
 }
 
 bool request(const char* symbol, int index, bool month) {
     State s = state.load();
-    if ((s != State::Idle && s != State::Failed) || millis() - finished < 1000 ||
+    if (!worker || !configured || (s != State::Idle && s != State::Failed) || millis() - finished < 1000 ||
         !WiFi.isConnected() || time(nullptr) < minClock) return false;
     if (!symbol || !*symbol || index < 0 || index >= 12 || strlen(symbol) >= sizeof(ticker) ||
         symbol[strspn(symbol, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789^.=-")]) return false;
@@ -169,7 +344,7 @@ bool receive(char* line, size_t len) {
 }
 
 const char* status() {
-    if (!worker) return "USB only";
+    if (!worker || !configured) return "USB only";
     if (state == State::Starting || !WiFi.isConnected()) return "Connecting";
     if (time(nullptr) < minClock) return "Sync clock";
     if (state == State::Failed) return "Fetch failed";

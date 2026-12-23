@@ -227,18 +227,13 @@ struct Screen : Theme {
     void terminalHome() {
         d.fillRect(6,10,4,18,green);
         d.fillRect(13,10,4,18,green);
-        text("POCKET KIT",25,19,green,bold,middle_left);
-        d.drawRect(202,13,28,13,dim);
-        d.fillRect(230,16,2,7,dim);
+        text("POCKET KIT",21,19,green,bold,middle_left);
         if (s.battery>=0) {
             snprintf(buf,sizeof(buf),"%d%%",s.battery);
-            text(buf,196,19,white,small,middle_right);
-            d.fillRect(204,15,24*s.battery/100,9,s.battery<20 ? red : green);
+            text(buf,169,19,s.battery<20 ? red : dim,small,middle_right);
         }
-        if (s.networkConfigured) {
-            for (int j=0;j<3;++j)
-                d.fillRect(136+5*j,22-j*4,3,4+j*4,s.networkConnected ? green : sun);
-        }
+        if (s.networkConfigured) dot(128,19,3,s.networkConnected ? green : sun);
+        moreButton();
         setupButton();
         const char* names[] = {"FOCUS","MARKETS","CLOCK","LEVEL","STOPWATCH","DICE"};
         const Color colors[] = {sun,green,blue,blue,sun,green};
@@ -328,16 +323,23 @@ struct Screen : Theme {
     void settings() {
         const auto& p=s.prefs;
         top("Settings",green);
-        const char* names[]={"Theme","Brightness","Auto-dim","Vibration"};
-        for (int i=0;i<4;++i) {
-            int y=57+i*35;
-            if (i) d.drawFastHLine(10,40+i*35,300,line);
+        const char* names[]={"Theme","Brightness","Auto-dim","Idle screen","Vibration"};
+        for (int i=0;i<5;++i) {
+            int y=54+i*29;
+            if (i) d.drawFastHLine(10,40+i*29,300,line);
             text(names[i],14,y,white,bold,middle_left);
-            if (i==1 || i==2) {
+            if (i==3) {
+                const char* mode=p.idlePhotos ? "Photos" : "Clock";
+                if (!p.idleSeconds) strcpy(buf,"Off");
+                else if (p.idleSeconds<60) snprintf(buf,sizeof(buf),"%s %ds",mode,p.idleSeconds);
+                else snprintf(buf,sizeof(buf),"%s %dm",mode,p.idleSeconds/60);
+                text(buf,275,y,p.idleSeconds ? green : dim,bold,middle_right);
+            } else if (i==1 || i==2) {
+                int seconds=p.dimSeconds;
                 if (i==1) snprintf(buf,sizeof(buf),"%d%%",p.brightness);
-                else if (!p.dimSeconds) strcpy(buf,"Never");
-                else if (p.dimSeconds<60) snprintf(buf,sizeof(buf),"%d sec",p.dimSeconds);
-                else snprintf(buf,sizeof(buf),"%d min",p.dimSeconds/60);
+                else if (!seconds) strcpy(buf,"Never");
+                else if (seconds<60) snprintf(buf,sizeof(buf),"%d sec",seconds);
+                else snprintf(buf,sizeof(buf),"%d min",seconds/60);
                 arrow(171,y,-1,blue);
                 text(buf,233,y,blue,bold);
             } else if (i==0) text(p.themeName(),275,y,green,bold,middle_right);
@@ -348,6 +350,29 @@ struct Screen : Theme {
         action(103,114,"Buttons",blue,dark);
         action(223,89,"Wi-Fi");
         dot(300,211,3,s.networkConnected ? green : s.networkConfigured ? sun : dim);
+    }
+    void idleSettings() {
+        const auto& p=s.prefs;
+        if (p.idlePhotos && s.media.sd && s.media.photoCount)
+            snprintf(buf,sizeof(buf),"%d photo%s",s.media.photoCount,s.media.photoCount==1 ? "" : "s");
+        else strcpy(buf,p.idlePhotos ? "No photos" : "");
+        top("Idle screen",green,buf);
+        const char* names[]={"Show","After",p.idlePhotos ? "Corner clock" : "Clock face"};
+        for (int i=0;i<3;++i) {
+            int y=66+48*i;
+            text(names[i],14,y,white,label,middle_left);
+            arrow(160,y,-1,blue);
+            arrow(300,y,1,blue);
+            if (!i) strcpy(buf,p.idlePhotos ? "Photo Frame" : "Clock");
+            else if (i==2) strcpy(buf,p.idlePhotos ? (p.cornerClock ? "On" : "Off") : faceNames[int(s.face)]);
+            else if (!p.idleSeconds) strcpy(buf,"Off");
+            else if (p.idleSeconds<60) snprintf(buf,sizeof(buf),"%d sec",p.idleSeconds);
+            else snprintf(buf,sizeof(buf),"%d min",p.idleSeconds/60);
+            text(buf,230,y,i==0 ? green : blue,fit(buf,118));
+            d.drawFastHLine(10,y+21,300,line);
+        }
+        action(8,148,"Preview",panel,blue);
+        action(164,148,"Done",green,dark);
     }
     void buttonSettings() {
         snprintf(buf,sizeof(buf),"Hold %.2f s",PadPress::holdMs*.001);
@@ -379,44 +404,37 @@ struct Screen : Theme {
     void motionSettings() {
         const auto& p=s.prefs;
         top("Motion",blue,s.imu ? "Gestures" : "No IMU");
-        const char* names[]={"Rotation","Shake back","Side flick","Desk tilt"};
+        const char* names[]={"Rotation","Shake back","Side flick","Desk tilt","Lap knock"};
+        const char* knocks[]={"Normal","Sensitive","Firm","Off"};
         const char* modes[]={"Focus + UI","Screen only","Off"};
-        const bool active[]={p.turn!=TurnMode::Off,p.shakeBack,p.flick,p.tiltNav};
-        for (int i=0;i<4;++i) {
-            int y=63+i*43;
+        const bool active[]={p.turn!=TurnMode::Off,p.shakeBack,p.flick,p.tiltNav,p.knock!=KnockMode::Off};
+        for (int i=0;i<5;++i) {
+            int y=61+i*39;
             text(names[i],14,y,white,bold,middle_left);
-            text(i ? (active[i] ? "On" : "Off") : modes[int(p.turn)],275,y,
+            text(i==4 ? knocks[int(p.knock)] : i ? (active[i] ? "On" : "Off") : modes[int(p.turn)],275,y,
                  active[i] ? green : dim,label,middle_right);
             arrow(296,y,1,blue);
-            d.drawFastHLine(10,y+21,300,line);
+            d.drawFastHLine(10,y+19,300,line);
         }
-        text(p.turn==TurnMode::Focus ? "Portrait starts, landscape pauses" :
-             p.turn==TurnMode::Display ? "Rotation keeps timers unchanged" : "Landscape locked",
-             160,227,dim,small);
     }
-    void networkInfo() {
-        top("Wi-Fi",blue);
-        text("Network",14,62,dim,label,middle_left);
-        text(networkState(),306,62,s.networkConnected ? green : sun,bold,middle_right);
-        text("Markets",14,98,dim,label,middle_left);
-        const char* feed=s.market.usb(s.now) ? "USB" : s.market.status;
-        text(feed,306,98,white,bold,middle_right);
-        d.drawFastHLine(10,121,300,line);
-        text("Set up or change Wi-Fi",14,146,green,label,middle_left);
-        text("Connect USB to your Mac and run",14,173,white,small,middle_left);
-        text("Set Up Wi-Fi.command",14,196,white,small,middle_left);
-        text("Use a 2.4 GHz network.",14,219,dim,small,middle_left);
+#include "wifi_views.inc"
+#include "media_views.inc"
+#include "video_views.inc"
+    void moreButton() {
+        plate(178,5,64,29,5,panel,blue);
+        text("MORE",204,19,blue,label);
+        arrow(231,19,1,blue);
     }
     void home() {
         if (terminal) { terminalHome(); return; }
         setupButton();
         for (int j=0;j<3;++j) slash(8+6*j,13,3,14,j==2 ? blue : sun);
         text("Pocket Kit",35,20,white,bold,middle_left);
-        time(198,20);
-        d.drawRect(210,13,27,14,dim);
-        d.fillRect(238,17,2,6,dim);
-        for (int j=0;j<4;++j)
-            d.fillRect(213+j*5,16,4,8,s.battery<=j*25 ? line : s.battery<20 ? red : blue);
+        if (s.battery>=0) {
+            snprintf(buf,sizeof(buf),"%d%%",s.battery);
+            text(buf,168,19,s.battery<20 ? red : dim,small,middle_right);
+        }
+        moreButton();
         const char* names[] = {"Focus","Markets","Clock","Level","Stopwatch","Dice"};
         const Color colors[] = {red,green,sun,blue,violet,pink};
         const Color bg[] = {0x231325,0x092222,0x1e201a,0x0b1e30,0x1a1634,0x23132e};
@@ -472,17 +490,20 @@ struct Screen : Theme {
         }
         timerKeys(f.running ? "Pause" : ready ? "Start" : "Resume","Skip",color);
     }
+#include "clock_faces.inc"
     void clockFace() {
+        if (s.clock.valid() && s.face>=ClockFace::Orbit) { artClock(); return; }
         const Clock& t=s.clock;
         bool tall=s.portrait();
         int cx=d.width()/2,cy=tall ? 150 : 116;
-        top("Clock",sun,s.analog ? "Analog" : "Digital");
+        snprintf(buf,sizeof(buf),"%s %d/%d",faceNames[int(s.face)],int(s.face)+1,int(ClockFace::Count));
+        top("Clock",sun,buf);
         if (!t.valid()) {
             text("Set local time",cx,cy-20,white,title);
             text(tall ? "USB: make sync" : "Connect USB and run make sync",cx,cy+20,dim,small);
             return;
         }
-        if (s.analog) {
+        if (s.face==ClockFace::Analog) {
             int r=tall ? 98 : 74;
             dot(cx,cy,r,panel);
             if (t.second) d.fillArc(cx,cy,r,r-2,-90,-90+6*t.second,sun);
@@ -838,13 +859,50 @@ struct Screen : Theme {
         action(101,104,"Lock edge",p.ready ? blue : panel,p.ready ? dark : dim);
         action(211,101,"Lock back",p.ready ? blue : panel,p.ready ? dark : dim);
     }
+#include "activity.inc"
+    void lapHistory() {
+        const auto& a=s.activity;
+        snprintf(buf,sizeof(buf),"%u saved",unsigned(a.records));
+        top("Lap log",green,buf);
+        if (!a.kept) {
+            text(a.available ? "No laps saved" : "Storage unavailable",160,98,white,bold);
+            text("Stopwatch / Activity",160,129,dim,small);
+        } else {
+            text("LAP",12,54,dim,legend,middle_left);
+            text("END",103,54,dim,legend,middle_left);
+            text("VIA",167,54,dim,legend,middle_left);
+            text("DURATION",307,54,dim,legend,middle_right);
+            for (int row=0;row<4 && row+a.first<a.kept;++row) {
+                const auto& lap=a.recent[row+a.first];
+                const int y=79+row*29;
+                snprintf(buf,sizeof(buf),"%u.%02u",unsigned(lap.session),unsigned(lap.lap));
+                text(buf,12,y,white,fit(buf,86),middle_left);
+                text(lap.time,103,y,dim,label,middle_left);
+                text(lap.source=='t' ? "Turn" : lap.source=='b' ? "Tap" : lap.source=='k' ? "Knock" : "Stop",
+                     166,y,lap.source=='s' ? sun : green,small,middle_left);
+                unsigned ms=lap.duration;
+                if (ms>=3600000) snprintf(buf,sizeof(buf),"%02u:%02u:%02u",ms/3600000,ms/60000%60,ms/1000%60);
+                else snprintf(buf,sizeof(buf),"%02u:%02u.%02u",ms/60000,ms/1000%60,ms/10%100);
+                text(buf,307,y,white,fit(buf,95),middle_right);
+            }
+        }
+        action(8,87,"Newer",panel,a.first ? white : dim);
+        action(101,118,"Activity",green,dark);
+        action(225,87,"Older",panel,a.first+4<a.kept ? white : dim);
+    }
     void stopwatch() {
         const auto& w=s.watch;
-        top("Stopwatch",violet);
+        const bool tall=s.portrait();
+        int left=tall ? 134 : 210;
+        rail(violet);
+        arrow(20,20,-1,blue);
+        text("Stopwatch",34,20,violet,fit("Stopwatch",left-38),middle_left);
+        plate(left,5,d.width()-left-7,30,6,panel,line);
+        text("Activity",(left+d.width()-7)/2-8,20,white,label);
+        arrow(d.width()-20,20,1,green);
         unsigned ms=w.elapsed;
         if (ms<3600000) snprintf(buf,sizeof(buf),"%02u:%02u.%02u",ms/60000,ms/1000%60,ms/10%100);
         else snprintf(buf,sizeof(buf),"%02u:%02u:%02u",ms/3600000,ms/60000%60,ms/1000%60);
-        bool tall=s.portrait();
         int cx=d.width()/2;
         text(buf,cx,tall ? 103 : 96,white,tall ? big : giant);
         for (unsigned i=0;i<30;++i)
@@ -883,9 +941,10 @@ struct Screen : Theme {
             action(32,d.width()-64,"Continue",green,ink);
             return;
         }
-        switch (s.page) {
+        switch (s.visiblePage()) {
         case Page::Home: home(); break;
         case Page::Settings: settings(); break;
+        case Page::IdleSettings: idleSettings(); break;
         case Page::Network: networkInfo(); break;
         case Page::Motion: motionSettings(); break;
         case Page::Buttons: buttonSettings(); break;
@@ -897,6 +956,14 @@ struct Screen : Theme {
         case Page::Clock: clockFace(); break;
         case Page::Level: level(); break;
         case Page::Watch: stopwatch(); break;
+        case Page::Activity: activityTracker(); break;
+        case Page::LapLog: lapHistory(); break;
+        case Page::Tools: moreTools(); break;
+        case Page::Videos: videoLibrary(); break;
+        case Page::Player: player(); break;
+        case Page::Photos: photoFrame(); break;
+        case Page::FrameSettings: frameSettings(); break;
+        case Page::Memo: voiceMemo(); break;
         case Page::Dice: dice(); break;
         }
         holdProgress();

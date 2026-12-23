@@ -123,6 +123,21 @@ class FeedTests(unittest.TestCase):
 
 
     @patch("tools.feed.serial.Serial")
+    def test_boot_retries_do_not_leak_into_photo_upload(self, serial):
+        dev = serial.return_value.__enter__.return_value
+        for duplicates in (0, 1, 2):
+            with self.subTest(duplicates=duplicates):
+                dev.reset_mock()
+                dev.readline.side_effect = [b"boot\r\n", b"", b"",
+                                            *([b"POCKET-KIT/1\r\n"] * (duplicates + 1)),
+                                            *([b""] if duplicates < 2 else []),
+                                            b"PHOTO/1 READY\r\n"]
+                with feed.device("test") as port:
+                    self.assertEqual(port.write.call_count, 3)
+                    port.write(b"PHOTO|4|0\n")
+                    self.assertEqual(port.readline(), b"PHOTO/1 READY\r\n")
+
+    @patch("tools.feed.serial.Serial")
     def test_wrong_device_never_receives_positions(self, serial):
         dev = serial.return_value.__enter__.return_value
         dev.readline.return_value = b""

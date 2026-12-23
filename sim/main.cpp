@@ -1,6 +1,7 @@
 #include <M5GFX.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <iostream>
@@ -54,7 +55,7 @@ void samplePose(kit::State& state, float roll, float pitch, float gyroSpeed = 0)
     const float y = std::cos(roll * rad) * std::sin(pitch * rad);
     const float z = std::cos(roll * rad) * std::cos(pitch * rad);
     state.tilt(roll, std::atan2(y, std::hypot(x, z)) / rad);
-    if (state.page == kit::Page::Level)
+    if (state.visiblePage() == kit::Page::Level)
         state.slope.sample(state.now, x, y, z, gyroSpeed);
 }
 
@@ -66,7 +67,99 @@ void holdPose(kit::State& state, float roll, float pitch, int milliseconds) {
     }
 }
 
+// Simulate the device's asynchronous responses without accessing host networks
+// or copying credentials out of the on-screen editor.
+struct DemoWifi {
+    using Command = kit::WifiCommand;
+    using Code = kit::WifiResult::Code;
+    static constexpr uint32_t delayMs = 650;
+    static constexpr const char* offlineName = "Offline test";
+    Command pending = Command::None;
+    uint32_t started = 0;
+    bool offline = false;
+
+    void update(kit::State& state) {
+        auto& command = state.wifi.command;
+        if (command != Command::None) {
+            pending = command == Command::Cancel ? Command::None : command;
+            command = Command::None;
+            started = state.now;
+            offline = pending == Command::Join && std::strcmp(state.wifi.draft.ssid, offlineName) == 0;
+        }
+        if (pending == Command::None || state.now - started < delayMs) return;
+        kit::WifiResult result{};
+        switch (pending) {
+        case Command::Scan:
+            result.code = Code::Scanned;
+            result.add("Studio", -45, true);
+            result.add("Moonbase", -53, true);
+            result.add(offlineName, -61, true);
+            result.add("Pixel Guest", -66, false);
+            result.add("Orbit 2G", -72, true);
+            result.add("Pocket Lab", -80, true);
+            break;
+        case Command::Join:
+            result.code = offline ? Code::JoinFailed : Code::Joined;
+            break;
+        case Command::Forget:
+            result.code = Code::Forgotten;
+            break;
+        default: return;
+        }
+        pending = Command::None;
+        state.wifiResult(result);
+    }
+};
+
+// UI-only media fixtures. The simulator never starts a Mac microphone,
+// reads a Pictures folder or exports audio.
+struct DemoMedia {
+    uint32_t started=0;
+    void setup(kit::Media& m) {
+        m.demo=m.sd=true;
+        m.photoCount=3;
+        m.memoCount=2;
+        m.memoIndex=1;
+        m.memoId=2;
+        m.durationMs=27500;
+    }
+    void update(kit::State& s) {
+        using Command=kit::Media::Command;
+        auto& m=s.media;
+        auto c=m.command;
+        m.command=Command::None;
+        bool closed=s.page!=kit::Page::Memo || s.focus.alert;
+        if (closed || c==Command::Stop || c==Command::Select) m.playing=false;
+        if (m.recording || m.playing) m.positionMs=s.now-started;
+        if (m.recording) {
+            m.level=25+int(55*std::abs(std::sin(m.positionMs/138.f)));
+            if (closed || c==Command::Save || m.positionMs>=kit::Media::maxSeconds*1000u) {
+                m.recording=false;
+                m.memoIndex=m.memoCount++;
+                m.memoId=m.memoCount;
+                m.durationMs=m.positionMs;
+                m.message="Demo saved in memory";
+            }
+        }
+        if (closed) return;
+        if (c==Command::Record || c==Command::Play) {
+            started=s.now;
+            m.positionMs=0;
+            m.recording=c==Command::Record;
+            m.playing=!m.recording;
+            m.message=m.recording ? "Demo only / mic off" : "Silent demo";
+        }
+        if (m.playing && m.positionMs>=m.durationMs) m.playing=false;
+        if (c==Command::Select) {
+            m.memoId=m.memoIndex+1;
+            m.durationMs=m.memoId==1 ? 9250 : 27500;
+            m.message=nullptr;
+        }
+    }
+};
+
 void snapshots(const std::filesystem::path& dir, kit::State& state) {
+    DemoMedia{}.setup(state.media);
     Screen screen;
     std::filesystem::create_directories(dir);
     std::string line;
@@ -74,17 +167,37 @@ void snapshots(const std::filesystem::path& dir, kit::State& state) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         state.ingest(line.c_str());
     }
+    using kit::ClockFace;
     using kit::Page;
-    struct Shot { Page page; const char* name; bool portrait = false, digital = false; };
+    struct Shot {
+        Page page;
+        const char* name;
+        bool portrait = false;
+        ClockFace face = ClockFace::Analog;
+    };
     const Shot pages[] = {
-        {Page::Home, "home"}, {Page::Focus, "focus"}, {Page::Clock, "clock"},
+        {Page::Home, "home"}, {Page::Tools,"tools"}, {Page::Videos,"videos"}, {Page::Player,"player"}, {Page::Photos,"photos"}, {Page::Memo,"memo"}, {Page::Focus, "focus"}, {Page::Clock, "clock"},
+        {Page::Clock, "clock-digital", false, ClockFace::Digital},
+        {Page::Clock, "clock-orbit", false, ClockFace::Orbit},
+        {Page::Clock, "clock-flip", false, ClockFace::Flip},
+        {Page::Clock, "clock-field", false, ClockFace::Field},
+        {Page::Clock, "clock-nixie", false, ClockFace::Nixie},
+        {Page::Clock, "clock-vfd", false, ClockFace::VFD},
         {Page::Compare, "compare"}, {Page::Value, "value"},
         {Page::Markets, "markets"}, {Page::Chart, "chart"}, {Page::Level, "level"},
         {Page::Watch, "watch"}, {Page::Dice, "dice"},
+        {Page::Activity, "activity"}, {Page::Activity, "portrait-activity", true},
+        {Page::LapLog, "activity-log"},
         {Page::Settings, "settings"}, {Page::Network, "wifi"}, {Page::Motion, "motion"},
         {Page::Buttons, "buttons"},
         {Page::Focus, "portrait-focus", true}, {Page::Watch, "portrait-watch", true},
-        {Page::Clock, "portrait-clock", true}, {Page::Clock, "portrait-digital", true, true}
+        {Page::Clock, "portrait-clock", true},
+        {Page::Clock, "portrait-digital", true, ClockFace::Digital},
+        {Page::Clock, "portrait-orbit", true, ClockFace::Orbit},
+        {Page::Clock, "portrait-flip", true, ClockFace::Flip},
+        {Page::Clock, "portrait-field", true, ClockFace::Field},
+        {Page::Clock, "portrait-nixie", true, ClockFace::Nixie},
+        {Page::Clock, "portrait-vfd", true, ClockFace::VFD}
     };
     for (auto skin : {kit::Skin::Terminal, kit::Skin::Amber, kit::Skin::Neon}) {
         const char* prefix = skin == kit::Skin::Terminal ? "" : skin == kit::Skin::Amber ? "amber-" : "neon-";
@@ -94,11 +207,15 @@ void snapshots(const std::filesystem::path& dir, kit::State& state) {
             auto path = dir / (prefix + std::string(name) + ".bmp");
             check(SDL_SaveBMP(screen.frame.get(), path.c_str()) == 0);
         };
-        for (auto [page, name, portrait, digital] : pages) {
+        for (auto [page, name, portrait, face] : pages) {
             auto shot = state;
             shot.prefs.skin = skin;
             shot.page = page;
-            shot.analog = !digital;
+            shot.face = face;
+            if (page==Page::Player) {
+                shot.video.start(0,shot.now);
+                shot.video.resetTime(38000,shot.now);
+            }
             shot.orient(portrait ? 1 : 0);
             if (!portrait && page == Page::Focus) {
                 auto holding = shot;
@@ -126,6 +243,63 @@ void snapshots(const std::filesystem::path& dir, kit::State& state) {
                 shot.watch.advance(55340);
                 shot.watch.splitLap();
                 shot.watch.advance(13450);
+            }
+            if (page == Page::Memo) {
+                auto recording=shot;
+                recording.media.recording=true;
+                recording.media.level=63;
+                recording.media.positionMs=18200;
+                save(recording,"recording");
+            }
+            if (page == Page::Photos) {
+                auto idle=shot;
+                idle.page=Page::IdleSettings;
+                idle.prefs.idlePhotos=true;
+                save(idle,"idle-settings");
+                idle.updateIdle(60000);
+                save(idle,"idle-photos");
+                auto full=shot;
+                full.media.controls=false;
+                save(full,"slideshow");
+                full.media.frame.look=kit::FramePrefs::CRT;
+                save(full,"photo-crt");
+                full.media.frame.look=kit::FramePrefs::NoisyCRT;
+                save(full,"photo-noise");
+                full.page=Page::FrameSettings;
+                full.media.frame.random=true;
+                save(full,"frame-settings");
+            }
+            if (page == Page::Activity || page == Page::LapLog) {
+                shot.page=Page::Activity;
+                auto& a=shot.activity;
+                if (!portrait && page==Page::Activity) save(shot,"activity-ready");
+                a.start(shot.clock);
+                for (int ms : {61020,184040,112860,155200}) {
+                    shot.tick(shot.now+ms);
+                    if (page==Page::LapLog && ms==112860) shot.knockLap();
+                    else shot.orient(shot.turns+1);
+                    a.saved(true);
+                }
+                if (portrait) save(shot,"activity-saved");
+                shot.tick(shot.now+72880);
+                shot.page=page;
+            }
+            if (page == Page::Network) {
+                auto wifi = shot;
+                DemoWifi demo;
+                wifi.tap(250, 210);
+                demo.update(wifi);
+                wifi.tick(wifi.now + DemoWifi::delayMs);
+                demo.update(wifi);
+                save(wifi, "wifi-list");
+                wifi.tap(90, 60);
+                save(wifi, "wifi-keyboard");
+                auto connected=shot;
+                connected.networkConfigured=connected.networkConnected=true;
+                strcpy(connected.networkName, wifi.wifi.draft.ssid);
+                connected.market.lastSync=0;
+                connected.market.status="WiFi";
+                save(connected, "wifi-connected");
             }
             if (page == Page::Level) {
                 auto edge = shot;
@@ -187,8 +361,14 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
     SDL_Texture* texture = nullptr;
 
     Feed feed;
+    DemoWifi wifi;
+    DemoMedia media;
+    media.setup(state.media);
+    bool wifiTitle = false;
     uint32_t prior=state.prefs.packed();
     uint16_t priorShortcuts = state.shortcuts.packed();
+    auto priorFace = state.face;
+    auto priorFrame = state.media.frame.packed();
     uint32_t lastAction=SDL_GetTicks()+1000;
     bool dimmed=false;
     uint8_t pads = 0;
@@ -206,7 +386,9 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
     bool running = true;
     float x = 0, y = 0;
     while (running) {
+        const bool wasAlert=state.focus.alert;
         state.tick(SDL_GetTicks() + 1000);
+        if (state.focus.alert && !wasAlert) lastAction=state.now;
         feed.pump(state);
         const float oldX = x, oldY = y;
         SDL_Event event;
@@ -214,7 +396,8 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
             if (event.type == SDL_QUIT) running = false;
             if (event.type == SDL_WINDOWEVENT) {
                 if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
-                    endTouch();
+                    state.touchUp(true);
+                    touching=false;
                     focused = false;
                     pads = 0;
                     mouseButtons = 0;
@@ -248,7 +431,10 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
                 continue;
             }
             if (event.type != SDL_KEYDOWN && event.type != SDL_KEYUP) continue;
-            if (event.type == SDL_KEYDOWN && !event.key.repeat) endTouch();
+            if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                state.touchUp(true);
+                touching=false;
+            }
             auto key = event.key.keysym.sym;
             if (key >= SDLK_a && key <= SDLK_c) {
                 if (event.key.repeat || !focused) continue;
@@ -262,12 +448,18 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
             }
             if (event.type != SDL_KEYDOWN) continue;
             lastAction = state.now;
+            if (state.idleActive && key!=SDLK_r && key!=SDLK_l && key!=SDLK_k && key!=SDLK_ESCAPE &&
+                key!=SDLK_1 && key!=SDLK_2 && key!=SDLK_3) {
+                if (!event.key.repeat) state.wakeIdle();
+                continue;
+            }
             const bool fine = (event.key.keysym.mod & KMOD_SHIFT) != 0;
             const float step = fine ? .1f : 1.f;
             switch (key) {
             case SDLK_ESCAPE: running = false; break;
             case SDLK_s: if (state.page==kit::Page::Home) state.tap(285,20); break;
             case SDLK_BACKSPACE: if (!event.key.repeat) state.shake(); break;
+            case SDLK_k: if (!event.key.repeat) state.knockLap(); break;
             case SDLK_r: case SDLK_l: {
                 const int direction = key == SDLK_r ? 1 : 3;
                 if (!event.key.repeat) turns = turns == direction ? 0 : direction;
@@ -292,14 +484,27 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
             }
         }
         updatePads(); // Advance holds each frame, even if SDL sent no events.
-        if (prior!=state.prefs.packed() || priorShortcuts != state.shortcuts.packed()) {
+        wifi.update(state);
+        media.update(state);
+        if (prior!=state.prefs.packed() || priorShortcuts != state.shortcuts.packed() ||
+            priorFace != state.face || priorFrame != state.media.frame.packed()) {
             prior=state.prefs.packed();
             priorShortcuts = state.shortcuts.packed();
-            if (!preferences.empty()) std::ofstream(preferences) << prior << '\n' << priorShortcuts << '\n';
+            priorFace = state.face;
+            priorFrame = state.media.frame.packed();
+            if (!preferences.empty())
+                std::ofstream(preferences) << prior << '\n' << priorShortcuts << '\n'
+                                           << int(priorFace) << '\n' << priorFrame << '\n';
         }
         samplePose(state, x, y, oldX != x || oldY != y ? 90.f : 0.f);
-        if (state.highlightMatch()) lastAction=state.now;
+        if (state.highlightMatch() || mouseButtons || pads) lastAction=state.now;
         state.orient(turns);
+        if (state.activity.pending) {
+            // The desktop preview keeps a private in-memory log for this run.
+            state.activity.saved(true);
+            lastAction=state.now;
+        }
+        state.updateIdle(state.now-lastAction);
         const bool resized = screen.resize(state);
         const auto& frame = screen.frame;
         if (resized) {
@@ -309,21 +514,26 @@ void interactive(kit::State& state, const std::filesystem::path& preferences) {
             check(texture);
             check(SDL_SetTextureScaleMode(texture, SDL_ScaleModeNearest) == 0);
         }
-        if (resized || appliedScale != scale) {
+        if (resized || appliedScale != scale)
             SDL_SetWindowSize(window, frame->w * scale, frame->h * scale);
+        const bool onNetwork = state.visiblePage() == kit::Page::Network;
+        if (wifiTitle != onNetwork || appliedScale != scale) {
             std::string title = "Pocket Kit (" + std::to_string(scale) + "x)";
+            if (onNetwork) title += " (Wi-Fi demo)";
             SDL_SetWindowTitle(window, title.c_str());
+            wifiTitle = onNetwork;
             appliedScale = scale;
         }
-        dimmed=state.prefs.shouldDim(state.now-lastAction);
-        if (dimmed) endTouch();
-        auto light=uint8_t(state.highlightMatch() ? 255 : dimmed ? 65 : 255*std::sqrt(state.prefs.brightness/100.f));
+        auto target=state.screenLight(state.now-lastAction);
+        dimmed=target.dimmed;
+        if (dimmed) { endTouch(); state.wifi.show=false; }
+        auto light=uint8_t(dimmed ? 65 : 255*std::sqrt(target.percent/100.f));
         SDL_SetTextureColorMod(texture,light,light,light);
         screen.render(state);
         check(SDL_UpdateTexture(texture, nullptr, frame->pixels, frame->pitch) == 0);
         check(SDL_RenderCopy(renderer, texture, nullptr, nullptr) == 0);
         SDL_RenderPresent(renderer);
-        SDL_Delay(state.page == kit::Page::Level ? 20 : 30);
+        SDL_Delay(state.visiblePage() == kit::Page::Level ? 20 : 30);
     }
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
@@ -340,6 +550,17 @@ int main(int argc, char** argv) try {
         return 2;
     }
     kit::State state{};
+    static const kit::Movie movies[]={
+        {{"PKV",1250,1,"","Alpine crossing",0},""},
+        {{"PKV",385,1,"","Night train",0},""},
+        {{"PKV",80,1,"Family clips","First steps",0},""},
+        {{"PKV",110,1,"Family clips","On the beach",0},""},
+        {{"PKV",56,1,"Road trip","Sunrise",0},""},
+        {{"PKV",96,1,"Road trip","Seaside",0},""},
+        {{"PKV",64,1,"Road trip","The pier",0},""}
+    };
+    state.video.items=movies;
+    state.video.count=std::size(movies);
     state.tick(1000);
     state.updatePads(0);
     state.battery = 85;
@@ -349,8 +570,12 @@ int main(int argc, char** argv) try {
         std::ifstream settings(preferences);
         uint32_t packed;
         uint16_t shortcuts;
+        unsigned face;
         if (settings >> packed) state.prefs = kit::UserPrefs::unpack(packed);
         if (settings >> shortcuts) state.shortcuts = kit::Shortcuts::unpack(shortcuts);
+        if (settings >> face && face < unsigned(kit::ClockFace::Count)) state.face = kit::ClockFace(face);
+        uint16_t frame;
+        if (settings >> frame) state.media.frame=kit::FramePrefs::unpack(frame);
         std::ifstream input(argv[2]);
         std::string line;
         while (std::getline(input,line)) state.ingest(line.c_str());
@@ -359,6 +584,8 @@ int main(int argc, char** argv) try {
         for (auto& pair : state.market.received) pair[0]=pair[1]=0;
     }
     std::time_t now = std::time(nullptr);
+    state.flicker.seed=uint32_t(now);
+    state.media.seed=uint32_t(now)|1u;
     std::tm local{};
     if (localtime_r(&now, &local)) {
         state.setClock(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,

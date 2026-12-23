@@ -105,13 +105,13 @@ static void portraitControls() {
 
     s.page = Page::Clock;
     s.orient(3);
-    const auto before = s.analog;
+    const auto before = s.face;
     s.tap(240, 190);
-    assert(s.analog == before);
+    assert(s.face == before);
     s.tap(120, 320);
-    assert(s.analog == before);
+    assert(s.face == before);
     s.tap(120, 250);
-    assert(s.analog != before);
+    assert(s.face != before);
 
     s.page = Page::Watch;
     s.orient(1);

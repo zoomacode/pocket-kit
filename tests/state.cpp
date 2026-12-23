@@ -95,15 +95,15 @@ static void preferences() {
         assert(p.brightness==v);
     }
     for (int v : {40,20,100,80}) {
-        s.tap(140,105);
+        s.tap(140,83);
         assert(p.brightness==v);
     }
     for (int v : {120,300,0,30,60}) {
         s.tap(139,120);
         assert(p.dimSeconds==v);
     }
-    s.tap(199,139);
-    s.tap(199,139);
+    s.tap(199,112);
+    s.tap(199,112);
     assert(p.dimSeconds==0 && !p.shouldDim(UINT32_MAX));
     s.tap(160,160);
     assert(!p.vibration);
@@ -125,7 +125,8 @@ static void preferences() {
     s.tap(319,220);
     assert(s.page==Page::Network);
     s.tap(180,215);
-    assert(s.page==Page::Network && !s.networkConfigured);
+    assert(s.page==Page::Network && !s.networkConfigured && s.wifi.busy());
+    s.tap(30,20); // Cancel scanning first.
     s.tap(30,20);
     assert(s.page==Page::Settings);
     s.tap(30,20);
@@ -198,7 +199,7 @@ static void calendar() {
     s.tap(160, 15);
     assert(s.page == Page::Clock && !s.clock.valid());
     s.tap(180, 110);
-    assert(!s.analog);
+    assert(s.face==kit::ClockFace::Digital);
     s.setClock(2024, 2, 28, 23, 59, 59);
     s.tick(999);
     assert(s.clock.day == 28 && s.clock.second == 59);

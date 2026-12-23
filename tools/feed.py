@@ -44,11 +44,21 @@ def auto_port():
 def handshake(dev):
     # Boot messages can arrive in a burst. Drain them before retrying so they
     # don't consume all our attempts before the firmware has initialized.
-    for _ in range(12):
+    for attempt in range(12):
         dev.write(b"KIT?\n")
         for _ in range(48):
             reply = dev.readline()
             if reply.strip() == b"POCKET-KIT/1":
+                # On reset several probes can queue before setup() completes.
+                # Consume their replies before the first command, especially
+                # before the uploader starts its binary transfer. Some early
+                # probes may have been lost during boot, so stop on timeout.
+                for _ in range(attempt):
+                    extra = dev.readline()
+                    if not extra:
+                        break
+                    if extra.strip() != b"POCKET-KIT/1":
+                        raise ValueError("Unexpected USB reply during Pocket Kit startup.")
                 return
             if not reply:
                 break

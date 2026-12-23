@@ -93,7 +93,7 @@ static void navigation() {
     assert(f.s.market.selected==0);
     f.s.page=Page::Clock;
     f.s.move(1);
-    assert(!f.s.analog);
+    assert(f.s.face==kit::ClockFace::Digital);
     f.s.page=Page::Focus;
     f.s.focus.running=true;
     f.s.move(-1);
@@ -108,6 +108,21 @@ static void navigation() {
     f.s.page=Page::Dice;
     f.s.shake();
     assert(f.s.page==Page::Dice && f.s.rollLeft);
+}
+
+static void idleRotation() {
+    Fixture f;
+    f.s.setClock(2026,1,1,12,30,0);
+    f.s.page=Page::Dice;
+    f.s.updateIdle(60000);
+    f.hold(700,0,0,1);
+    f.hold(100,2,0,1); // A shake can't roll the hidden dice.
+    assert(f.s.idleActive && !f.s.rollLeft && f.count==0);
+    f.hold(700,0,1,0);
+    f.hold(700,-1,0,0);
+    assert(f.s.portrait() && f.s.idleActive && f.last==Gesture::Turn);
+    f.s.touchDown(88,180);
+    assert(f.s.page==Page::Dice && !f.s.idleActive && !f.s.portrait() && !f.s.rollLeft);
 }
 
 static void ordinaryMovement() {
@@ -132,5 +147,6 @@ int main() {
     pixelsAndTouch();
     quarterTurn();
     navigation();
+    idleRotation();
     ordinaryMovement();
 }

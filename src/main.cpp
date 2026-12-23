@@ -4,6 +4,9 @@
 #include "kit.hpp"
 #include "gestures.hpp"
 #include "market_wifi.hpp"
+#include "lap_log.hpp"
+#include "media_device.hpp"
+#include "video_device.hpp"
 #include "ui.hpp"
 
 namespace {
@@ -19,6 +22,8 @@ uint32_t sampleCount=0, eventCount=0;
 Preferences storage;
 constexpr char prefsKey[] = "prefs-v1";
 constexpr char shortcutsKey[] = "pads-v1";
+constexpr char faceKey[] = "clock-face";
+constexpr char frameKey[] = "frame-v1";
 bool haveStorage = false;
 uint32_t savedAt[kit::maxSymbols][2]{}, attempted[kit::maxSymbols][2]{};
 uint32_t lastAction = 0, lastRTC = 0, alarmAt = 0;
@@ -26,7 +31,9 @@ bool redraw = true, dimmed = false;
 uint8_t motorLevel=0;
 uint32_t motorStopped=0;
 bool settling=false;
+bool fastSamples=false; // Shared only while holding the sensor bus.
 uint32_t frames = 0;
+int lastScan = -1;
 char symbols[kit::maxSymbols * sizeof(kit::Symbol)] = {};
 char holdings[512] = {};
 
@@ -45,9 +52,13 @@ void loadStorage() {
     if (!haveStorage) return;
     state.prefs = kit::UserPrefs::unpack(storage.getUInt(prefsKey));
     state.shortcuts = kit::Shortcuts::unpack(storage.getUShort(shortcutsKey));
+    state.media.frame = kit::FramePrefs::unpack(storage.getUShort(frameKey));
+    auto face=storage.getUChar(faceKey);
+    if (face<uint8_t(kit::ClockFace::Count)) state.face=kit::ClockFace(face);
     if (storage.getBytes("network", &network, sizeof(network)) != sizeof(network) ||
         network.ssid[32] || network.password[63]) network = kit::Network{};
     state.networkConfigured = network.ssid[0]!=0;
+    strcpy(state.networkName,network.ssid);
     auto& m = state.market;
     if (storage.getString("symbols", symbols, sizeof(symbols))) m.configure(symbols);
     if (storage.getString("holdings", holdings, sizeof(holdings)) && !strncmp(holdings,"H|",2))
@@ -83,13 +94,14 @@ __attribute__((noinline)) void reportStatus() {
     const auto& c=state.clock;
     const auto& prefs=state.prefs;
     const char* wifi = !state.networkConfigured ? "off" : state.networkConnected ? "connected" : "connecting";
-    const char* events[]={"none","turn","shake","flick","tilt","roll"};
+    const char* events[]={"none","turn","shake","flick","tilt","roll","knock"};
     Serial.printf("POCKET-STATUS/1 board=%s display=%dx%d touch=%d imu=%d rtc=%d "
                   "time=%04d-%02d-%02dT%02d:%02d:%02d storage=%d settings=%d "
                   "charts=%d saved=%d group=%d points=%d frames=%lu uptime=%lu "
                   "theme=%s brightness=%d dim=%d vibration=%d wifi=%s "
                   "samples=%lu turns=%d gesture=%s events=%lu focus=%d "
-                  "steady=%d locked=%d matched=%d mg=%.0f gyro=%.1f\n",
+                  "steady=%d locked=%d matched=%d mg=%.0f gyro=%.1f face=%u scan=%d "
+                  "idleclock=%d idlephotos=%d delay=%d idlems=%lu lapstore=%d laps=%lu tracking=%d sd=%d photos=%d memos=%d videos=%d rec=%d mic=%d spk=%d\n",
                   M5.getBoard()==m5::board_t::board_M5StackCore2 ? "core2" : "other",
                   M5.Display.width(),M5.Display.height(),M5.Touch.isEnabled(),state.imu,
                   M5.Rtc.isEnabled(),c.year,c.month,c.day,c.hour,c.minute,c.second,
@@ -99,13 +111,43 @@ __attribute__((noinline)) void reportStatus() {
                   prefs.vibration,wifi,(unsigned long)sampleCount,state.rotation(),
                   events[int(lastGesture)],(unsigned long)eventCount,state.focus.running,
                   state.slope.ready,state.matching(),state.matching() && state.slope.matched,
-                  state.slope.gravity*1000.f,state.slope.gyro);
+                  state.slope.gravity*1000.f,state.slope.gyro,unsigned(state.face),
+                  lastScan,state.idleActive && !state.showingIdlePhotos,state.showingIdlePhotos,
+                  prefs.idleSeconds,(unsigned long)(state.now-lastAction),
+                  state.activity.available,(unsigned long)state.activity.records,state.activity.running,
+                  state.media.sd,state.media.photoCount,state.media.memoCount,state.video.count,state.media.recording,
+                  M5.Mic.isEnabled(),M5.Speaker.isEnabled());
 }
 
 void ingest(const char* line) {
     if (!strcmp(line,"KIT?")) { Serial.println("POCKET-KIT/1"); return; }
     if (!strcmp(line,"STATUS?")) { reportStatus(); return; }
+    if (video_device::request(state,line,lap_log::exporting() || media_device::transferring())) return;
+    if (media_device::request(state,line,lap_log::exporting() || video_device::transferring() ||
+                             state.page==Page::Player)) return;
+    if (!strcmp(line,"LAPS?")) {
+        if (state.activity.running || state.activity.pending || video_device::transferring() || lap_log::exporting() || media_device::transferring())
+            Serial.println("LAPS/1 BUSY");
+        else lap_log::exportUsb();
+        return;
+    }
+    // A USB hardware check can open the same picker from Home. Network
+    // names and password entry remain exclusively on the touchscreen.
+    if (!strcmp(line,"WIFI-SCAN?")) {
+        if (state.page!=Page::Home || state.focus.alert || state.pad.mask || state.wifi.busy()) {
+            Serial.println("SCAN BUSY");
+            return;
+        }
+        state.page=Page::Network;
+        state.wakeIdle();
+        state.wifi.scan();
+        lastAction=state.now;
+        redraw=true;
+        Serial.println("SCAN STARTED");
+        return;
+    }
     if (!strncmp(line,"W|",2)) {
+        if (market_wifi::setupBusy()) { Serial.println("W ERROR"); return; }
         kit::Network next{};
         bool ok = !strcmp(line+2,"forget") || next.parse(line+2);
         if (!ok || !haveStorage || storage.putBytes("network",&next,sizeof(next))!=sizeof(next)) {
@@ -158,12 +200,39 @@ void ingest(const char* line) {
     if (storage.putBytes(key,&cache,sizeof(cache)) == sizeof(cache)) savedAt[i][r]=q.stamp;
 }
 
+void pollWifiSetup() {
+    using Command=kit::WifiCommand;
+    auto& w=state.wifi;
+    // Deliver cancellation before consuming results. Retry a pending request
+    // after the network worker finishes any chart already in progress.
+    switch (w.command) {
+    case Command::Cancel: market_wifi::cancel(); break;
+    case Command::Scan:
+        if (!market_wifi::scan()) return;
+        lastScan=-1;
+        break;
+    case Command::Join: if (!market_wifi::join(w.draft)) return; break;
+    case Command::Forget: if (!market_wifi::forget()) return; break;
+    case Command::None: break;
+    }
+    w.command=Command::None;
+    static kit::WifiResult result;
+    if (market_wifi::poll(result)) {
+        if (result.code==kit::WifiResult::Code::Scanned) lastScan=result.count;
+        else if (result.code==kit::WifiResult::Code::ScanFailed) lastScan=-2;
+        state.wifiResult(result);
+        result={};
+        redraw=true;
+    }
+}
+
 void pollFeed() {
     static char line[1450], response[1450];
     static size_t n=0;
     state.networkConnected = state.networkConfigured && WiFi.isConnected();
     for (int budget=2048; budget && Serial.available(); --budget) {
         int c=Serial.read();
+        if (video_device::consume(uint8_t(c)) || media_device::consume(state.media,uint8_t(c))) continue;
         if (c=='\n') {
             if (n && n<sizeof(line)) { line[n]=0; ingest(line); }
             n=0;
@@ -174,10 +243,12 @@ void pollFeed() {
     }
     auto& m=state.market;
     if (market_wifi::receive(response,sizeof(response))) ingest(response);
+    pollWifiSetup();
     m.status=market_wifi::status();
     // Only fetch visible data. A chart takes priority over the next summary row.
     bool group=state.page==Page::Compare || state.page==Page::Value;
-    if (m.usb(state.now) || dimmed || (!group && state.page!=Page::Markets && state.page!=Page::Chart)) return;
+    if (m.usb(state.now) || dimmed || state.idleActive ||
+        (!group && state.page!=Page::Markets && state.page!=Page::Chart)) return;
     int first = state.page==Page::Chart ? m.selected : m.first;
     int end = state.page==Page::Chart ? first+1 : std::min(first+kit::rows,m.size);
     int r = state.page==Page::Chart ? m.range : 0;
@@ -204,8 +275,10 @@ void readSensor(void*) {
                                sqrtf(g.x*g.x+g.y*g.y+g.z*g.z)};
             xQueueSend(samples,&sample,0);
         }
+        // Catch brief knocks without quadrupling the sampling rate in other apps.
+        const TickType_t period=pdMS_TO_TICKS(fastSamples ? 5 : 20);
         xSemaphoreGive(bus);
-        vTaskDelayUntil(&wake,pdMS_TO_TICKS(20));
+        vTaskDelayUntil(&wake,period);
     }
 }
 
@@ -221,6 +294,7 @@ void motion() {
         // Ignore the contaminated readings, including the brief spin-down.
         if (motorLevel || (settling && a.time-motorStopped<65u)) {
             gestures.suppress(a.time);
+            state.activity.waitingKnock=false;
             continue;
         }
         settling=false;
@@ -231,6 +305,7 @@ void motion() {
             lastGesture=event;
             ++eventCount;
         }
+        if (state.idleActive) continue;
         bool home=state.page==Page::Home && !dimmed;
         if (state.focus.alert || (!home && state.page!=Page::Level)) continue;
         // Pre-fill the filter on Home so a stationary unit is ready when
@@ -255,16 +330,18 @@ void input() {
     // The strip is also reported as a touch. Split in physical coordinates,
     // before applying the rotation for the visible panel.
     bool tap=t.wasPressed() && M5.Touch.getTouchPointRaw().y<240 && t.y>=0 && t.y<240;
-    if (state.drag.active) {
+    if (t.isPressed()) lastAction=state.now;
+    if (state.drag.active || state.slide.active || state.video.touching) {
         if (!t.isPressed() || M5.Touch.getCount()!=1 || pads || dimmed ||
             M5.Touch.getTouchPointRaw().y>=240) {
-            state.touchUp();
+            state.touchUp(pads || dimmed || M5.Touch.getCount()>1 ||
+                          (t.isPressed() && M5.Touch.getTouchPointRaw().y>=240));
             redraw=true;
         } else {
             const auto point=kit::logicalTouch(t.x,t.y,state.rotation());
             int before=state.focus.minutes;
             state.touchMove(point.x,point.y);
-            if (before!=state.focus.minutes || !state.drag.active) redraw=true;
+            if (before!=state.focus.minutes || (!state.drag.active && !state.slide.active)) redraw=true;
             lastAction=state.now;
         }
     }
@@ -275,6 +352,7 @@ void input() {
     }
     auto before=state.prefs.packed();
     auto previous=state.shortcuts.packed();
+    auto priorFrame=state.media.frame.packed();
     bool pending=state.pad.pending();
     bool panelTap=tap && !dimmed && !pads && !state.pad.mask;
     lastAction=state.now;
@@ -286,6 +364,9 @@ void input() {
     if (tap || pending!=state.pad.pending()) redraw=true;
     auto after=state.prefs.packed();
     auto shortcuts=state.shortcuts.packed();
+    auto frame=state.media.frame.packed();
+    if (priorFrame!=frame && (!haveStorage || storage.putUShort(frameKey,frame)!=sizeof(frame)))
+        Serial.println("Pocket Kit could not save frame settings.");
     if (before!=after && (!haveStorage || storage.putUInt(prefsKey,after)!=sizeof(after)))
         Serial.println("Pocket Kit could not save preferences.");
     if (previous!=shortcuts && (!haveStorage || storage.putUShort(shortcutsKey,shortcuts)!=sizeof(shortcuts)))
@@ -298,7 +379,7 @@ void powerAndAlert() {
         redraw=true;
     } else if (!state.focus.alert) alarmAt=0;
     bool buzz=state.prefs.vibration && alarmAt && state.now-alarmAt<1150 && (state.now-alarmAt)%420<170;
-    uint8_t target=buzz ? 180 : state.hapticLevel();
+    uint8_t target=state.media.recording ? 0 : buzz ? 180 : state.hapticLevel();
     if (target!=motorLevel) {
         // An enable can partially succeed. Always schedule a stop, and
         // retry a failed disable on the next loop.
@@ -306,10 +387,11 @@ void powerAndAlert() {
         if (target || ok) motorLevel=target;
         if (!motorLevel) { motorStopped=millis(); settling=true; }
     }
-    bool idle=state.prefs.shouldDim(state.now-lastAction);
-    uint8_t brightness=state.highlightMatch() ? 255 : idle ? 24 : state.prefs.brightness * 255 / 100;
+    auto light=state.screenLight(state.now-lastAction);
+    if (light.dimmed) state.wifi.show=false;
+    uint8_t brightness=light.dimmed ? 24 : light.percent*255/100;
     if (M5.Display.getBrightness()!=brightness) M5.Display.setBrightness(brightness);
-    if (idle!=dimmed) { dimmed=idle; redraw=true; }
+    if (light.dimmed!=dimmed) { dimmed=light.dimmed; redraw=true; }
 }
 
 void battery() {
@@ -322,8 +404,19 @@ void battery() {
 
 void paint() {
     static uint32_t last=0;
-    bool moving = !dimmed && (state.pad.pending() || state.page==Page::Level || state.page==Page::Watch || state.rollLeft);
-    if (!redraw && state.now-last<(moving ? 36u : 250u)) return;
+    static int lastGlassSecond=-1;
+    bool moving = !dimmed && !state.idleActive && (state.media.audio() || state.pad.pending() || state.page==Page::Level || state.page==Page::Watch ||
+                              (state.page==Page::Activity && state.activity.running) ||
+                              state.wifi.busy() || state.rollLeft);
+    // The glass and wire patterns are fixed between ticks. Avoid drawing
+    // them into PSRAM repeatedly while the clock is sitting on a desk.
+    bool glass=state.tubeDigits() && !state.pad.pending() && !state.flicker.active();
+    if (state.flicker.active()) moving=true;
+    const bool grain=state.visiblePage()==Page::Photos && (state.media.photo || state.media.demo) &&
+                     state.media.frame.look==kit::FramePrefs::NoisyCRT;
+    if (!redraw && (glass ? lastGlassSecond==state.clock.second :
+                    state.now-last<(moving ? 36u : grain ? 125u : 250u))) return;
+    lastGlassSecond=glass ? state.clock.second : -1;
     const int turns=state.rotation();
     using Pixel=lgfx::swap565_t;
     auto* pixels=static_cast<Pixel*>(canvas.getBuffer());
@@ -343,8 +436,8 @@ void paint() {
 
 void setup() {
     auto cfg=M5.config();
-    cfg.internal_mic=false;
-    cfg.internal_spk=false;
+    cfg.internal_mic=true;
+    cfg.internal_spk=true;
     M5.begin(cfg);
     Serial.setRxBufferSize(4096);
     Serial.begin(115200);
@@ -357,31 +450,63 @@ void setup() {
     }
     state.tick(millis());
     state.rng=esp_random();
+    state.media.seed=esp_random()|1u;
+    state.flicker.seed=esp_random();
     portrait.setPsram(true);
     portrait.setColorDepth(16);
     bus=xSemaphoreCreateMutex();
-    samples=xQueueCreate(16,sizeof(kit::Sample));
+    samples=xQueueCreate(40,sizeof(kit::Sample));
     state.imu=M5.Imu.isEnabled() && bus && samples && portrait.createSprite(240,320);
     auto dt=M5.Rtc.getDateTime();
     if (dt.isValid()) state.setClock(dt.date.year,dt.date.month,dt.date.date,
                                     dt.time.hours,dt.time.minutes,dt.time.seconds);
     loadStorage();
+    media_device::begin(state.media);
+    state.activity.available=lap_log::begin([](const char* row) { state.activity.remember(row); });
+    state.activity.session=lap_log::lastSession();
+    state.activity.records=lap_log::count();
     if (state.imu && xTaskCreatePinnedToCore(readSensor,"motion",4096,nullptr,2,nullptr,
                                            xPortGetCoreID())!=pdPASS) state.imu=false;
     market_wifi::start(network);
+    network={}; // The worker owns its copy after startup.
     lastAction=state.now;
 }
 
 void loop() {
     if (state.imu) xSemaphoreTake(bus,portMAX_DELAY);
     M5.update();
+    const bool wasIdle=state.idleActive;
     state.tick(millis());
+    const auto oldFace=state.face;
     motion();
     input();
+    if (oldFace!=state.face) {
+        redraw=true;
+        if (!haveStorage || storage.putUChar(faceKey,uint8_t(state.face))!=1)
+            Serial.println("Pocket Kit could not save the clock face.");
+    }
+    // Select the idle view before loading a photo so the first frame is ready
+    // when painted. A change of slide is never a user interaction.
+    if (video_device::transferring()) lastAction=state.now;
+    state.updateIdle(state.now-lastAction);
+    if (media_device::update(state)) {
+        if (!state.idleActive) lastAction=state.now;
+        redraw=true;
+    }
+    if (video_device::update(state)) redraw=true;
     powerAndAlert();
     pollFeed();
+    if (wasIdle!=state.idleActive) redraw=true;
     battery();
+    fastSamples=state.listeningForKnock();
     if (state.imu) xSemaphoreGive(bus);
+    // Never hold the sensor bus while writing flash or streaming USB data.
+    if (state.activity.pending) {
+        state.activity.saved(lap_log::append(state.activity.row));
+        redraw=true;
+    }
+    lap_log::pump();
+    media_device::pump();
     paint();
     delay(5);
 }

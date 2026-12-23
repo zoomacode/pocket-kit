@@ -10,15 +10,17 @@ struct Sample {
     float x,y,z,speed;
 };
 
-enum class Gesture { None, Turn, Shake, Flick, Tilt, Roll };
+enum class Gesture { None, Turn, Shake, Flick, Tilt, Roll, Knock };
 
 struct Gestures {
     Orientation orientation;
     DeskTilt desk;
+    DeskKnock knock;
     FlickDetector flick;
     uint32_t lastEvent=0;
     bool cooling=false;
     void suppress(uint32_t time) {
+        knock.reset();
         desk.reset();
         flick.reset();
         lastEvent=time;
@@ -30,11 +32,25 @@ struct Gestures {
         int turn=orientation.sample(a.time,a.x,a.y,a.z,a.speed);
         if (turn>=0) {
             int old=s.rotation();
+            const bool wasIdle=s.idleActive;
             s.orient(turn);
             suppress(a.time);
-            if (old!=s.rotation()) return Gesture::Turn;
+            s.activity.waitingKnock=false;
+            if (old!=s.rotation() || (wasIdle && !s.idleActive)) return Gesture::Turn;
         }
-        if (touching || s.focus.alert || s.matching()) {
+        if (s.listeningForKnock() && !touching && !s.hapticLevel()) {
+            desk.reset();
+            flick.reset();
+            cooling=true;
+            lastEvent=a.time;
+            bool pair=knock.sample(a.time,a.x,a.y,a.z,a.speed,s.prefs.knock);
+            s.activity.waitingKnock=knock.waiting();
+            return pair && s.knockLap() ? Gesture::Knock : Gesture::None;
+        }
+        knock.reset();
+        s.activity.waitingKnock=false;
+        if (touching || s.page==Page::Player || s.idleActive || s.focus.alert || s.matching() ||
+            (s.page==Page::Activity && s.activity.running)) {
             suppress(a.time);
             return Gesture::None;
         }
@@ -69,7 +85,8 @@ struct Gestures {
         bool onDesk=!impulse;
         if (!(onDesk ? s.prefs.tiltNav : s.prefs.flick)) return Gesture::None;
         if (s.page==Page::Level || s.page==Page::Settings ||
-            s.page==Page::Motion || s.page==Page::Network || s.page==Page::Buttons) return Gesture::None;
+            s.page==Page::Motion || s.page==Page::Network || s.page==Page::Buttons ||
+            s.page==Page::FrameSettings || s.page==Page::IdleSettings) return Gesture::None;
         s.move(onDesk ? lean : impulse,onDesk);
         return onDesk ? Gesture::Tilt : Gesture::Flick;
     }
